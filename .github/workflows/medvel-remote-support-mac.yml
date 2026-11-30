@@ -9,7 +9,7 @@ on:
         default: "1.0.0"
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Build the app (Apple Silicon + Intel in one)
