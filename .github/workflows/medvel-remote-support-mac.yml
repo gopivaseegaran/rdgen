@@ -1,0 +1,61 @@
+# Builds "Medvel Remote Support" - Gee Apps' Mac app for its own MeshCentral (sa.geeapps.in).
+# Run from Actions -> Medvel Remote Support (Mac app) -> Run workflow. Download the artifact (a .dmg).
+name: Medvel Remote Support (Mac app)
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "App version"
+        default: "1.0.0"
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the app (Apple Silicon + Intel in one)
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="${{ github.event.inputs.version }}"
+          APP="build/Medvel Remote Support.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          swiftc -O -target arm64-apple-macos12 -framework Cocoa -framework WebKit medvel-mac/main.swift -o build/mrs-arm64
+          swiftc -O -target x86_64-apple-macos12 -framework Cocoa -framework WebKit medvel-mac/main.swift -o build/mrs-x86_64
+          lipo -create build/mrs-arm64 build/mrs-x86_64 -output "$APP/Contents/MacOS/MedvelRemoteSupport"
+          # icon: the Medvel icon already in this repo
+          mkdir -p build/AppIcon.iconset
+          SRC=rdgen-upload/medvel/icon/get_png
+          for s in 16 32 64 128 256 512; do
+            sips -s format png -z $s $s "$SRC" --out build/AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+            d=$((s*2)); sips -s format png -z $d $d "$SRC" --out build/AppIcon.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Medvel Remote Support</string>
+            <key>CFBundleDisplayName</key><string>Medvel Remote Support</string>
+            <key>CFBundleIdentifier</key><string>in.geeapps.medvel.remotesupport</string>
+            <key>CFBundleExecutable</key><string>MedvelRemoteSupport</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$V</string>
+            <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSHumanReadableCopyright</key><string>© 2026 Gee Apps, Madurai</string>
+          </dict></plist>
+          PLIST
+          sed -i '' 's/^          //' "$APP/Contents/Info.plist"
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep -s - "$APP"
+          mkdir -p build/dmg && cp -R "$APP" build/dmg/ && ln -s /Applications build/dmg/Applications
+          hdiutil create -volname "Medvel Remote Support" -srcfolder build/dmg -ov -format UDZO "build/MedvelRemoteSupport-$V.dmg"
+          ls -la build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MedvelRemoteSupport-mac
+          path: build/MedvelRemoteSupport-*.dmg
+          retention-days: 30
