@@ -1,9 +1,13 @@
 // Medvel Remote Support - a small native Mac app for Gee Apps' own MeshCentral (sa.geeapps.in).
 // One window with Apple's WebKit, the Mac menus (so Cmd+C / Cmd+V work), downloads to ~/Downloads,
 // file pickers, MeshCentral's pop-up windows, and the login + 2FA kept between launches.
+// Saved login: the password is kept in the Mac's Keychain and only filled in after Touch ID (or the
+// Mac password / Apple Watch) - see LoginHelper. 2FA codes are never stored.
 // Pages on other sites open in the normal browser. Built by .github/workflows/medvel-remote-support-mac.yml
 import Cocoa
 import WebKit
+import LocalAuthentication
+import Security
 
 let homeURL = URL(string: "https://sa.geeapps.in/")!
 let homeHost = "sa.geeapps.in"
@@ -20,7 +24,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDel
             c.websiteDataStore = .default()           // persistent: stays signed in
             c.preferences.javaScriptCanOpenWindowsAutomatically = true
             c.preferences.setValue(true, forKey: "developerExtrasEnabled")
-            c.applicationNameForUserAgent = "Version/17.0 Safari/605.1.15 MedvelRemoteSupport/1.0"
+            c.applicationNameForUserAgent = "Version/17.0 Safari/605.1.15 MedvelRemoteSupport/1.1"
+            LoginHelper.shared.install(on: c)
             return c
         }()
         web = WKWebView(frame: .zero, configuration: cfg)
@@ -143,6 +148,225 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDel
     }
 }
 
+// ---- Saved password -------------------------------------------------------------------------
+// The password sits in the login Keychain as a generic password ("Medvel Remote Support
+// (sa.geeapps.in)" in Keychain Access). The app reads it only after Touch ID, the Mac password or
+// an Apple Watch says it is you (LocalAuthentication). It is filled into MeshCentral's own login
+// form; nothing is sent anywhere else.
+enum Vault {
+    static let service = "Medvel Remote Support (sa.geeapps.in)"
+    private static var base: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+    }
+    @discardableResult static func save(_ user: String, _ pass: String) -> Bool {
+        delete()
+        var q = base
+        q[kSecAttrAccount as String] = user
+        q[kSecAttrLabel as String] = service
+        q[kSecValueData as String] = Data(pass.utf8)
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+    static var savedUser: String? {
+        var q = base
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let d = out as? [String: Any] else { return nil }
+        return d[kSecAttrAccount as String] as? String
+    }
+    static func load() -> (user: String, pass: String)? {
+        var q = base
+        q[kSecReturnAttributes as String] = true
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let d = out as? [String: Any],
+              let u = d[kSecAttrAccount as String] as? String,
+              let data = d[kSecValueData as String] as? Data,
+              let p = String(data: data, encoding: .utf8) else { return nil }
+        return (u, p)
+    }
+    static func delete() { SecItemDelete(base as CFDictionary) }
+}
+
+enum Unlock {
+    /// Touch ID; falls back to Apple Watch or the Mac's password when Touch ID cannot be used.
+    static func ask(_ reason: String, _ done: @escaping (Bool) -> Void) {
+        let ctx = LAContext()
+        ctx.localizedCancelTitle = "Type it myself"
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else { done(false); return }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            DispatchQueue.main.async { done(ok) }
+        }
+    }
+    static var hasTouchID: Bool {
+        let ctx = LAContext(); var err: NSError?
+        return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) && ctx.biometryType == .touchID
+    }
+}
+
+final class LoginHelper: NSObject, WKScriptMessageHandler {
+    static let shared = LoginHelper()
+    private var pending: (user: String, pass: String)?
+    private var autoTried = false        // one automatic attempt per launch
+    private var savedFailed = false
+    private let defaults = UserDefaults.standard
+
+    var autoSignIn: Bool {
+        get { defaults.object(forKey: "autoSignIn") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "autoSignIn") }
+    }
+    private var neverSave: Bool {
+        get { defaults.bool(forKey: "neverSavePassword") }
+        set { defaults.set(newValue, forKey: "neverSavePassword") }
+    }
+
+    // Runs in MeshCentral's pages: notices the login form, remembers what was typed when it is
+    // submitted, and offers window.__mrsFill for the app to sign in with.
+    private static let script = """
+    (function () {
+      if (window.__mrsReady) return; window.__mrsReady = true;
+      function vis(e) { return e && e.offsetParent !== null; }
+      function pw() { return Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(vis)[0]; }
+      function userFor(p) {
+        var u = document.getElementById('username'); if (vis(u)) return u;
+        var scope = p.form || document;
+        return Array.prototype.slice.call(scope.querySelectorAll('input')).filter(function (e) {
+          return vis(e) && (e.type === 'text' || e.type === 'email');
+        })[0];
+      }
+      function post(m) { try { window.webkit.messageHandlers.mrs.postMessage(m); } catch (e) {} }
+      function grab() {
+        var p = pw(); if (!p || !p.value) return;
+        var u = userFor(p); post({ t: 'creds', u: u ? u.value : '', p: p.value });
+      }
+      document.addEventListener('submit', grab, true);
+      document.addEventListener('click', function (e) {
+        if (e.target.closest && e.target.closest('button, input[type=submit], input[type=button]')) grab();
+      }, true);
+      document.addEventListener('keydown', function (e) { if (e.key === 'Enter') grab(); }, true);
+      window.__mrsFill = function (user, pass) {
+        var p = pw(); if (!p) return 'no-form';
+        var u = userFor(p);
+        function set(el, v) {
+          el.focus(); el.value = v;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (u) set(u, user); set(p, pass);
+        var scope = p.form || document;
+        var b = scope.querySelector('button[type=submit], input[type=submit]');
+        if (b) b.click(); else if (p.form) { p.form.requestSubmit ? p.form.requestSubmit() : p.form.submit(); }
+        return 'ok';
+      };
+      setTimeout(function () {
+        post({ t: 'page', login: !!pw(), failed: /login failed|invalid (user|password)/i.test(document.body ? document.body.innerText : '') });
+      }, 400);
+    })();
+    """
+
+    func install(on c: WKWebViewConfiguration) {
+        c.userContentController.addUserScript(
+            WKUserScript(source: LoginHelper.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        c.userContentController.add(self, name: "mrs")
+    }
+
+    func userContentController(_ ucc: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host.lowercased() == homeHost,
+              let body = m.body as? [String: Any], let t = body["t"] as? String, let web = m.webView else { return }
+        if t == "creds" {
+            if let u = body["u"] as? String, let p = body["p"] as? String, !p.isEmpty { pending = (u, p) }
+            return
+        }
+        guard t == "page" else { return }
+        let onLogin = body["login"] as? Bool ?? false
+        let failed = body["failed"] as? Bool ?? false
+        if onLogin {
+            if failed {
+                pending = nil
+                if autoTried && !savedFailed && Vault.savedUser != nil { savedFailed = true; offerForget(web) }
+                return
+            }
+            if autoSignIn && !autoTried && Vault.savedUser != nil { autoTried = true; signIn(web) }
+        } else if let p = pending {
+            pending = nil              // the password got past the login page: worth keeping
+            offerSave(p.user, p.pass, web)
+        }
+    }
+
+    func signIn(_ web: WKWebView) {
+        guard let user = Vault.savedUser else { return }
+        Unlock.ask("sign in to Medvel Remote Support as \(user)") { ok in
+            guard ok, let c = Vault.load() else { return }
+            web.evaluateJavaScript("window.__mrsFill && window.__mrsFill(\(LoginHelper.js(c.user)), \(LoginHelper.js(c.pass)))")
+        }
+    }
+
+    /// From the menu: try again even if this launch already tried.
+    func signInNow(_ web: WKWebView?) {
+        guard let web = web else { return }
+        guard Vault.savedUser != nil else {
+            alert(web, "No saved password yet",
+                  "Sign in once with your user name and password, then choose Save when the app offers it.")
+            return
+        }
+        autoTried = true; savedFailed = false
+        signIn(web)
+    }
+
+    func forget(_ web: WKWebView?) {
+        guard let user = Vault.savedUser else {
+            if let w = web { alert(w, "No saved password", "There is no password saved in this app.") }
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Remove the saved password for \(user)?"
+        a.informativeText = "You will type the password yourself until you save it again."
+        a.addButton(withTitle: "Remove"); a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { Vault.delete(); neverSave = false }
+    }
+
+    private func offerSave(_ user: String, _ pass: String, _ web: WKWebView) {
+        if let s = Vault.load(), s.user == user, s.pass == pass { return }
+        if neverSave { return }
+        let updating = Vault.savedUser != nil
+        let a = NSAlert()
+        a.messageText = updating ? "Update the saved password?" : "Save your password?"
+        a.informativeText = "Medvel Remote Support can keep the password for \(user.isEmpty ? "this account" : user) in your Mac's Keychain. "
+            + "Next time \(Unlock.hasTouchID ? "Touch ID" : "your Mac password") signs you in. Your 2FA code is still typed by you."
+        a.addButton(withTitle: updating ? "Update" : "Save")
+        a.addButton(withTitle: "Not Now")
+        if !updating { a.addButton(withTitle: "Never for This App") }
+        let done: (NSApplication.ModalResponse) -> Void = { r in
+            if r == .alertFirstButtonReturn { Vault.save(user, pass); self.savedFailed = false }
+            else if r == .alertThirdButtonReturn { self.neverSave = true }
+        }
+        if let w = web.window { a.beginSheetModal(for: w, completionHandler: done) } else { done(a.runModal()) }
+    }
+
+    private func offerForget(_ web: WKWebView) {
+        let a = NSAlert()
+        a.messageText = "The saved password did not work"
+        a.informativeText = "It may have been changed. Remove it? After you sign in with the new one, the app offers to save it."
+        a.addButton(withTitle: "Remove"); a.addButton(withTitle: "Keep")
+        let done: (NSApplication.ModalResponse) -> Void = { r in if r == .alertFirstButtonReturn { Vault.delete() } }
+        if let w = web.window { a.beginSheetModal(for: w, completionHandler: done) } else { done(a.runModal()) }
+    }
+
+    private func alert(_ web: WKWebView, _ title: String, _ text: String) {
+        let a = NSAlert(); a.messageText = title; a.informativeText = text; a.addButton(withTitle: "OK")
+        if let w = web.window { a.beginSheetModal(for: w, completionHandler: nil) } else { a.runModal() }
+    }
+
+    static func js(_ s: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: [s]), let t = String(data: d, encoding: .utf8) else { return "''" }
+        return String(t.dropFirst().dropLast())   // ["…"] -> "…", safely escaped
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMenu()
@@ -165,6 +389,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func zoomReset() { current?.pageZoom = 1 }
     @objc func newWindow() { _ = Browser(url: homeURL) }
     @objc func openInBrowser() { NSWorkspace.shared.open(current?.url ?? homeURL) }
+    @objc func signInTouchID() { LoginHelper.shared.signInNow(current) }
+    @objc func forgetPassword() { LoginHelper.shared.forget(current) }
+    @objc func toggleAutoSignIn(_ sender: NSMenuItem) {
+        LoginHelper.shared.autoSignIn.toggle()
+        sender.state = LoginHelper.shared.autoSignIn ? .on : .off
+    }
     @objc func openSupportPage() { NSWorkspace.shared.open(URL(string: "https://sa.geeapps.in/medvel-support")!) }
 
     private func item(_ t: String, _ s: Selector?, _ k: String, _ mods: NSEvent.ModifierFlags = .command, target: AnyObject? = nil) -> NSMenuItem {
@@ -204,10 +434,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.addItem(item("Actual Size", #selector(zoomReset), "0", target: self))
         view.addItem(.separator())
         view.addItem(item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
+        let account = NSMenu(title: "Account")
+        account.addItem(item(Unlock.hasTouchID ? "Sign In with Touch ID" : "Sign In with Saved Password", #selector(signInTouchID), "l", [.command, .shift], target: self))
+        let auto = item("Sign In Automatically When the App Opens", #selector(toggleAutoSignIn(_:)), "", target: self)
+        auto.state = LoginHelper.shared.autoSignIn ? .on : .off
+        account.addItem(auto)
+        account.addItem(.separator())
+        account.addItem(item("Forget Saved Password…", #selector(forgetPassword), "", target: self))
         let win = NSMenu(title: "Window")
         win.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
         win.addItem(item("Zoom", #selector(NSWindow.performZoom(_:)), ""))
-        for (title, sub) in [("", app), ("File", file), ("Edit", edit), ("View", view), ("Window", win)] {
+        for (title, sub) in [("", app), ("File", file), ("Edit", edit), ("View", view), ("Account", account), ("Window", win)] {
             let top = NSMenuItem(title: title, action: nil, keyEquivalent: ""); top.submenu = sub; main.addItem(top)
         }
         NSApp.mainMenu = main
