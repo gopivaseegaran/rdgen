@@ -6,7 +6,7 @@ on:
     inputs:
       version:
         description: "App version"
-        default: "1.0.0"
+        default: "1.1.0"
 jobs:
   build:
     runs-on: macos-15-intel
@@ -19,8 +19,8 @@ jobs:
           V="${{ github.event.inputs.version }}"
           APP="build/Medvel Remote Support.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          swiftc -O -swift-version 5 -target arm64-apple-macos12 -framework Cocoa -framework WebKit medvel-mac/main.swift -o build/mrs-arm64
-          swiftc -O -swift-version 5 -target x86_64-apple-macos12 -framework Cocoa -framework WebKit medvel-mac/main.swift -o build/mrs-x86_64
+          swiftc -O -swift-version 5 -target arm64-apple-macos12 -framework Cocoa -framework WebKit -framework LocalAuthentication -framework Security medvel-mac/main.swift -o build/mrs-arm64
+          swiftc -O -swift-version 5 -target x86_64-apple-macos12 -framework Cocoa -framework WebKit -framework LocalAuthentication -framework Security medvel-mac/main.swift -o build/mrs-x86_64
           lipo -create build/mrs-arm64 build/mrs-x86_64 -output "$APP/Contents/MacOS/MedvelRemoteSupport"
           # icon: the Medvel icon already in this repo
           mkdir -p build/AppIcon.iconset
